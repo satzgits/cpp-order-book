@@ -1,7 +1,17 @@
+// CI builds in Release mode, which defines NDEBUG and silently disables assert().
+// Undefine it so every check below really runs.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include <cassert>
+#include <cmath>
+#include <iostream>
+
 #include "../src/order_book.hpp"
 #include "../src/matching.hpp"
-#include <cassert>
-#include <iostream>
+
+// Prices are doubles: 100.10 - 100.00 is 0.0999999..., not 0.10, so compare with a tolerance.
+static bool approx(double a, double b) { return std::fabs(a - b) < 1e-9; }
 
 void test_basic_order_insertion() {
     OrderBook book;
@@ -10,7 +20,7 @@ void test_basic_order_insertion() {
 
     assert(book.get_best_bid() == 100.00);
     assert(book.get_best_ask() == 100.10);
-    assert(book.get_spread() == 0.10);
+    assert(approx(book.get_spread(), 0.10));
     std::cout << "  ✓ Basic order insertion and book state\n";
 }
 
@@ -81,7 +91,7 @@ void test_spread_calculation() {
     assert(book.get_spread() == 0.0);
 
     book.add_limit_order(Side::SELL, 100.10, 300);
-    assert(book.get_spread() == 0.10);
+    assert(approx(book.get_spread(), 0.10));
     std::cout << "  ✓ Spread calculation with empty sides\n";
 }
 
@@ -122,8 +132,8 @@ void test_midpoint_and_total_depth() {
 
     double bid = book.get_best_bid();   // 100.05
     double ask = book.get_best_ask();   // 100.10
-    assert(book.get_midpoint() == 0.5 * (bid + ask));
-    assert(book.get_spread() == ask - bid);
+    assert(approx(book.get_midpoint(), 0.5 * (bid + ask)));
+    assert(approx(book.get_spread(), ask - bid));
 
     assert(book.get_total_depth(Side::BUY) == 800);
     assert(book.get_total_depth(Side::SELL) == 400);
@@ -140,7 +150,7 @@ void test_imbalance() {
     book.add_limit_order(Side::BUY, 100.00, 400);
     book.add_limit_order(Side::SELL, 100.10, 200);
     // bid 400, ask 200 -> (400-200)/600 = 1/3
-    assert(std::abs(book.get_imbalance() - (1.0 / 3.0)) < 1e-6);
+    assert(approx(book.get_imbalance(), 1.0 / 3.0));
 
     std::cout << "  ✓ Order book imbalance\n";
 }

@@ -5,8 +5,10 @@
 #include <map>
 #include <queue>
 #include <vector>
-#include <mutex>
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <functional>
 #include <iostream>
 #include <iomanip>
 
@@ -14,7 +16,7 @@ class OrderBook {
 public:
     using OrderQueue = std::queue<Order>;
 
-    OrderBook() : next_order_id_(1), next_trade_id_(1) {}
+    OrderBook() : next_order_id_(1) {}
 
     uint64_t add_limit_order(Side side, double price, uint64_t quantity) {
         uint64_t id = next_order_id_++;
@@ -60,7 +62,10 @@ public:
                 filtered.push(o);
             }
             queue = filtered;
-            if (found) return true;
+            if (found) {
+                remove_empty_levels();  // a cancelled last order must not leave an empty price level
+                return true;
+            }
         }
 
         for (auto& [price, queue] : asks_) {
@@ -76,15 +81,19 @@ public:
                 filtered.push(o);
             }
             queue = filtered;
-            if (found) return true;
+            if (found) {
+                remove_empty_levels();
+                return true;
+            }
         }
 
         return false;
     }
 
+    // bids_ is sorted descending (std::greater), so begin() is the highest bid.
     double get_best_bid() const {
         if (bids_.empty()) return 0.0;
-        return bids_.rbegin()->first;
+        return bids_.begin()->first;
     }
 
     double get_best_ask() const {
@@ -114,17 +123,10 @@ public:
         return (bid_vol - ask_vol) / total;
     }
 
+    // bids_ and asks_ are different map types (different comparators), so a ternary
+    // cannot pick between them; dispatch to a template helper instead.
     uint64_t get_total_depth(Side side) const {
-        const auto& book = (side == Side::BUY) ? bids_ : asks_;
-        uint64_t total = 0;
-        for (const auto& [price, queue] : book) {
-            std::queue<Order> q = queue;
-            while (!q.empty()) {
-                total += q.front().quantity;
-                q.pop();
-            }
-        }
-        return total;
+        return (side == Side::BUY) ? total_volume(bids_) : total_volume(asks_);
     }
 
     bool has_enough_depth(Side side, uint64_t quantity) const {
@@ -137,56 +139,20 @@ public:
         size_t order_count;
     };
 
+    // Best price first on both sides: bids_ iterates high->low, asks_ low->high.
     std::vector<DepthLevel> get_depth(size_t levels, Side side) const {
-        std::vector<DepthLevel> depth;
-        const auto& book = (side == Side::BUY) ? bids_ : asks_;
-        if (side == Side::BUY) {
-            auto it = book.rbegin();
-            while (it != book.rend() && depth.size() < levels) {
-                uint64_t vol = 0;
-                std::queue<Order> q = it->second;
-                while (!q.empty()) {
-                    vol += q.front().quantity;
-                    q.pop();
-                }
-                depth.push_back({it->first, vol, it->second.size()});
-                ++it;
-            }
-        } else {
-            auto it = book.begin();
-            while (it != book.end() && depth.size() < levels) {
-                uint64_t vol = 0;
-                std::queue<Order> q = it->second;
-                while (!q.empty()) {
-                    vol += q.front().quantity;
-                    q.pop();
-                }
-                depth.push_back({it->first, vol, it->second.size()});
-                ++it;
-            }
-        }
-        return depth;
+        return (side == Side::BUY) ? collect_depth(bids_, levels) : collect_depth(asks_, levels);
     }
 
     uint64_t get_volume_at_price(double price, Side side) const {
-        auto& book = (side == Side::BUY) ? bids_ : asks_;
-        auto it = book.find(price);
-        if (it == book.end()) return 0;
-
-        uint64_t volume = 0;
-        std::queue<Order> q = it->second;
-        while (!q.empty()) {
-            volume += q.front().quantity;
-            q.pop();
-        }
-        return volume;
+        return (side == Side::BUY) ? volume_at(bids_, price) : volume_at(asks_, price);
     }
 
     void print_book() const {
         std::cout << "\n=== Order Book ===\n";
 
         std::cout << "\n  Bids (descending price):\n";
-        for (auto it = bids_.rbegin(); it != bids_.rend(); ++it) {
+        for (auto it = bids_.begin(); it != bids_.end(); ++it) {
             uint64_t vol = 0;
             std::queue<Order> q = it->second;
             size_t count = q.size();
@@ -250,7 +216,38 @@ private:
     std::map<double, OrderQueue> asks_;
     std::vector<Trade> trades_;
     uint64_t next_order_id_;
-    uint64_t next_trade_id_;
+
+    static uint64_t queue_volume(const OrderQueue& queue) {
+        uint64_t volume = 0;
+        OrderQueue q = queue;
+        while (!q.empty()) {
+            volume += q.front().quantity;
+            q.pop();
+        }
+        return volume;
+    }
+
+    template <typename Book>
+    static uint64_t total_volume(const Book& book) {
+        uint64_t total = 0;
+        for (const auto& level : book) total += queue_volume(level.second);
+        return total;
+    }
+
+    template <typename Book>
+    static std::vector<DepthLevel> collect_depth(const Book& book, size_t levels) {
+        std::vector<DepthLevel> depth;
+        for (auto it = book.begin(); it != book.end() && depth.size() < levels; ++it) {
+            depth.push_back(DepthLevel{it->first, queue_volume(it->second), it->second.size()});
+        }
+        return depth;
+    }
+
+    template <typename Book>
+    static uint64_t volume_at(const Book& book, double price) {
+        auto it = book.find(price);
+        return (it == book.end()) ? 0 : queue_volume(it->second);
+    }
 
     std::vector<Trade> match_order(Order& incoming) {
         std::vector<Trade> trades;
